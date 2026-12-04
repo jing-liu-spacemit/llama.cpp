@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-stream.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -1583,6 +1584,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     loras            (params.loras),
     mctx             (params.mctx),
     cross            (params.cross),
+    mstream          (params.mstream),
     moe_cache        (params.moe_cache),
     prec_policy      (params.prec_policy),
     hdmd             (params.hdmd),
@@ -2417,12 +2419,52 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
 
+    // MoE expert streaming: make the selected experts cache-resident and remap the ids fed to the
+    //   expert GEMMs to cache slots; the routing itself (weights, scales, biases) keeps the original ids
+    llama_moe_stream_layer * msl = mstream ? mstream->layer(il) : nullptr;
+    if (msl && !msl->matches(gate_exps, up_exps, down_exps, gate_up_exps)) {
+        msl = nullptr; // a different expert group of the same layer (e.g. grovemoe chexps), not streamed
+    }
+
+    // a ubatch can touch more distinct experts than the cache holds; the expert GEMMs then run in
+    //   waves of at most stream_wave_cap experts, the pairs of the other waves masked to zero and the
+    //   wave outputs summed. n_touch_max caps at n_expert, so each expert is loaded at most once per
+    //   ubatch regardless of batch size - wave splitting bounds prefill I/O to one sweep of them.
+    uint32_t n_stream_waves  = 1;
+    uint32_t stream_wave_cap = 0;
+    if (msl) {
+        // worst-case distinct experts: n_expert_used per token, but never more than n_expert total
+        const uint64_t n_touch_max = std::min<uint64_t>((uint64_t) n_expert, (uint64_t) n_tokens*n_expert_used);
+        if (n_touch_max > msl->n_slots) {
+            // the cache must hold three sets at once: this wave's experts, the next wave's preloaded
+            //   experts (so its loads overlap this wave's compute), and n_expert_used parking slots
+            //   the masked-out pairs GEMM against (Metal needs a slot at most once per token row).
+            //   so cap + cap + n_expert_used = n_slots -> cap = (n_slots - n_expert_used)/2
+            stream_wave_cap = msl->n_slots > (uint32_t) n_expert_used ? (msl->n_slots - (uint32_t) n_expert_used)/2 : 0;
+            if (stream_wave_cap < (uint32_t) n_expert_used) {
+                // a wave must fit at least n_expert_used experts, i.e. n_slots >= 3*n_expert_used
+                GGML_ABORT("MoE expert streaming: multi-pass expert GEMMs need an expert cache of at least "
+                           "3*n_expert_used slots (have %u, need %u); increase --moe-stream-cache or reduce -ub",
+                        msl->n_slots, 3*(uint32_t) n_expert_used);
+            }
+            n_stream_waves = (uint32_t) ((n_touch_max + stream_wave_cap - 1)/stream_wave_cap); // ceil(n_touch_max/cap)
+        }
+    }
+
+    ggml_tensor * ids_gemm = selected_experts;
+    if (msl && n_stream_waves == 1) {
+        ggml_tensor * ids_cont = ggml_cont(ctx0, selected_experts); // top_k output is a view
+        ids_gemm = ggml_map_custom1(ctx0, ids_cont, llama_moe_stream_remap, 1, msl);
+        cb(ids_gemm, "ffn_moe_topk_stream", il);
+    }
+
     // the experts of host-resident layers may be read from the MoE cache, and part of the misses computed from the host experts
     // the CPU part does not support weights before the FFN, LoRAs or rotated experts
     const std::array<ggml_tensor *, 4> exps = { up_exps, gate_exps, down_exps, gate_up_exps };
     const bool can_cpu_share = !weight_before_ffn && loras->empty() &&
         std::none_of(exps.begin(), exps.end(), [&](ggml_tensor * w) { return w != nullptr && hdmd != nullptr && hdmd->rot.count(w) > 0; });
-    const llm_graph_moe_cache_slots cache = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, can_cpu_share, il);
+    const llm_graph_moe_cache_slots cache = msl ? llm_graph_moe_cache_slots{} :
+        build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, can_cpu_share, il);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2595,7 +2637,42 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
-    ggml_tensor * experts = build_experts(cur, selected_experts, cache.slots, true);
+    ggml_tensor * experts = nullptr;
+
+    if (msl && n_stream_waves > 1) {
+        ggml_tensor * ids_cont = ggml_cont(ctx0, selected_experts);
+
+        for (uint32_t w = 0; w < n_stream_waves; w++) {
+            ggml_tensor * args[2] = { ids_cont, nullptr };
+            int n_args = 1;
+            if (experts != nullptr) {
+                // ordering token: forces this wave's ids op to run after the previous wave's GEMMs
+                //   consumed their slots; a 1-element view keeps the cross-backend copy tiny
+                args[1] = ggml_view_1d(ctx0, experts, 1, 0);
+                n_args  = 2;
+            }
+            ggml_tensor * ids_w = ggml_custom_4d(ctx0, GGML_TYPE_I32,
+                    ids_cont->ne[0], ids_cont->ne[1], 1, 1,
+                    args, n_args, llama_moe_stream_wave_ids, 1, msl->wave_userdata(w, stream_wave_cap));
+            cb(ids_w, "ffn_moe_wave_ids", il);
+
+            ggml_tensor * e_w = build_experts(cur, selected_experts, ids_w, false);
+
+            ggml_tensor * margs[2] = { ids_cont, ids_w };
+            ggml_tensor * mask_w = ggml_custom_4d(ctx0, GGML_TYPE_F32,
+                    1, n_expert_used, n_tokens, 1,
+                    margs, 2, llama_moe_stream_wave_mask, 1, msl->wave_userdata(w, stream_wave_cap));
+            cb(mask_w, "ffn_moe_wave_mask", il);
+
+            e_w = ggml_mul(ctx0, e_w, mask_w); // zero the pairs that belong to other waves
+
+            experts = experts == nullptr ? e_w : ggml_add(ctx0, experts, e_w);
+            ggml_build_forward_expand(gf, experts);
+        }
+    } else {
+        // The streamed weight is already a cache tensor. Scales and biases still use the router ids.
+        experts = build_experts(cur, selected_experts, msl ? ids_gemm : cache.slots, !msl);
+    }
     if (cache.cpu_ids != nullptr) {
         // the cached experts and the misses computed from the host experts, each reads the others as zero
         // the cached experts come first in the graph, so that they are computed while the misses are

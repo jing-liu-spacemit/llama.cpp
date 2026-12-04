@@ -17,6 +17,7 @@
 struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
+struct llama_moe_stream;
 struct llama_model;
 
 // available models
@@ -985,6 +986,7 @@ struct llama_model {
     ggml_backend_buffer_type_t select_buft(int il) const;
 
     bool has_tensor_overrides() const;
+    llama_moe_stream * moe_stream() const;
 
     const struct ggml_tensor * get_tensor(const char * name) const;
 
@@ -1036,6 +1038,7 @@ struct llama_model_base : public llama_model {
     const int TENSOR_NOT_REQUIRED;
     const int TENSOR_SKIP;
     const int TENSOR_SKIP_IF_VIRTUAL;
+    const int TENSOR_STREAMED;
     const int TENSOR_ALLOW_RESHAPE;
     const int TENSOR_READ_LAZY;
 
