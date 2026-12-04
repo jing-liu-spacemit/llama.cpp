@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Native, hardware-free protocol and API checks. No elevated host privileges.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d "${TMPDIR:-/tmp}/k3-provider.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+flags=(-std=c++17 -Wall -Wextra -Werror -pthread -Iprovider -Ivendor -Ivendor/hash)
+cc -Ivendor/hash -c vendor/hash/sha256/sha256.c -o "$work/sha.o"
+c++ "${flags[@]}" -c provider/k3-index.cpp -o "$work/index.o"
+c++ "${flags[@]}" provider/tests/index.cpp "$work/"{index,sha}.o -o "$work/index"
+"$work/index"
+python3 provider/tests/prepare-compat.py "$work/index"
+c++ "${flags[@]}" provider/tests/files.cpp provider/k3-files.cpp "$work/sha.o" -o "$work/files"
+printf abc > "$work/abc"
+"$work/files" "$work/abc"
+c++ "${flags[@]}" provider/tests/runtime.cpp provider/k3-{runtime,files}.cpp "$work/"{index,sha}.o -o "$work/runtime"
+for pass in 1 2; do
+    unshare -Ur "$work/runtime" "$work"
+    printf 'runtime lifecycle pass %d OK\n' "$pass"
+done
+c++ -std=c++17 -Iinclude -Isrc -Iggml/include -Iggml/src -ffunction-sections -fdata-sections \
+    provider/tests/select.cpp src/llama-moe-stream-k3.cpp -Wl,--gc-sections -o "$work/select"
+"$work/select" "$work"

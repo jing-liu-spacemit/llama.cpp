@@ -1,0 +1,500 @@
+#!/usr/bin/python3 -I
+"""Prepare an IME2 image under an administrator-provisioned storage policy."""
+
+import argparse
+from contextlib import ExitStack, contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import uuid
+
+POLICY = Path('/etc/llama-k3/storage.json')
+TRUST_ANCHOR = Path('/')
+OWNER = 0
+STAGING = Path('/var/tmp')
+SHAPE = (48, 128)  # the format produced by repack.cpp
+BDF = r'[0-9a-f]{4}:[0-9a-f]{2}:[0-1][0-9a-f]\.[0-7]'
+HASH = r'[0-9a-f]{64}'
+CHUNK = 4 << 20
+MAX = (1 << 63) - 1
+
+
+def need(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def trusted_dir(path):
+    path = Path(path)
+    need(path.is_absolute() and '..' not in path.parts, 'expected canonical absolute path')
+    current = TRUST_ANCHOR
+    for component in ('', *path.relative_to(current).parts):
+        current = current / component
+        s = current.lstat()
+        need(stat.S_ISDIR(s.st_mode) and s.st_uid == OWNER and not s.st_mode & 0o022,
+             f'untrusted directory: {current}')
+
+
+def regular(path, private=False):
+    path = Path(path)
+    trusted_dir(path.parent)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        s = os.fstat(fd)
+        need(stat.S_ISREG(s.st_mode) and s.st_uid == OWNER and s.st_nlink == 1 and not s.st_mode & (0o077 if private else 0o022),
+             f'untrusted regular file: {path}')
+        return os.fdopen(fd, 'rb')
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    need(len(obj) == len(pairs), 'duplicate JSON key')
+    return obj
+
+
+@contextmanager
+def directory_fd(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def publish(path, obj, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        name = tmp.name
+        try:
+            tmp.write(json.dumps(obj, separators=(',', ':')).encode() + b'\n')
+            tmp.flush()
+            os.fchmod(tmp.fileno(), mode)
+            os.fsync(tmp.fileno())
+            os.replace(name, path)
+            with directory_fd(path.parent) as fd:
+                os.fsync(fd)
+        finally:
+            Path(name).unlink(missing_ok=True)
+
+
+def sector(x):
+    return type(x) is int and 0 <= x <= MAX and x % 512 == 0
+
+
+def validate(policy):
+    need(type(policy['version']) is int and policy['version'] == 1 and
+         isinstance(policy['devices'], list), 'invalid storage policy')
+    ids = set()
+    devices = policy['devices']
+    for key in ('eui', 'bdf', 'lock'):
+        need(len({d[key] for d in devices}) == len(devices), f'duplicate {key}')
+    for d in devices:
+        need(isinstance(d['serial'], str) and re.fullmatch(r'[ -~]{1,20}', d['serial']) and
+             not d['serial'].endswith(' ') and type(d.get('allow_noiommu', False)) is bool and
+             re.fullmatch(BDF, d['bdf']) and re.fullmatch('[0-9a-f]{16}', d['eui']) and int(d['eui'], 16),
+             'invalid device identity')
+        need(sector(d['start']) and sector(d['end']) and d['start'] < d['end'], 'invalid approved interval')
+        need(isinstance(d['allocations'], list), 'invalid allocation list')
+        last = d['start']
+        for a in sorted(d['allocations'], key=lambda x: x['offset']):
+            off, size = a['offset'], a['bytes']
+            need(sector(off) and sector(size) and size and last <= off and off + size <= d['end'],
+                 'invalid or overlapping allocation')
+            need(a['status'] in ('pending', 'ready') and re.fullmatch(HASH, a['model_sha256']) and
+                 isinstance(a['id'], str) and a['id'] and a['id'] not in ids, 'invalid allocation identity')
+            if 'layers' in a:
+                validate_layers(a['layers'], size)
+            ids.add(a['id'])
+            last = off + size
+
+
+def first_fit(start, end, occupied, length):
+    for left, right in sorted(occupied):
+        if left - start >= length:
+            return start
+        start = right
+    return start if end - start >= length else None
+
+
+def blocks(f, offset, length):
+    while length:
+        count = min(CHUNK, length)
+        buf = os.pread(f.fileno(), count, offset)
+        need(len(buf) == count, 'short range read')
+        yield buf
+        length -= count
+        offset += count
+
+
+def digest_range(f, offset, length):
+    h = hashlib.sha256()
+    for buf in blocks(f, offset, length):
+        h.update(buf)
+    return h.hexdigest()
+
+
+def verify(f, offset, length, expected):
+    need(digest_range(f, offset, length) == expected, 'installed image digest mismatch')
+
+
+def identity(st):
+    return dict(model_dev=st.st_dev, model_ino=st.st_ino, model_ctime_ns=st.st_ctime_ns,
+                model_size=st.st_size, model_mtime_ns=st.st_mtime_ns)
+
+
+def validate_layers(layers, length):
+    nl, ne = SHAPE
+    need(isinstance(layers, list) and len(layers) == nl, 'wrong layer count')
+    pos = 0
+    for layer in layers:
+        sizes = layer['sizes']
+        need(sector(layer['offset']) and layer['offset'] == pos and type(layer['experts']) is int and
+             layer['experts'] == ne and isinstance(sizes, list) and len(sizes) == 3 and
+             all(sector(n) and n for n in sizes), 'invalid trusted layer extent')
+        pos += ne * sum(sizes)
+        need(pos <= length, 'layer outside allocation')
+    need(pos == length, 'layer coverage mismatch')
+
+
+def parse_index(data, length):
+    rows = data.decode('ascii').splitlines()
+    nl, ne = SHAPE
+    need(len(rows) == nl*ne*3, 'incomplete index')
+    layers = []
+    offset = 0
+    for i, row in enumerate(rows):
+        l, rem = divmod(i, ne*3)
+        e, k = divmod(rem, 3)
+        fields = row.split('\t')
+        need(len(fields) == 6 and fields[:4] == list(map(str, (l,e,k,offset))) and
+             re.fullmatch(r'[1-9][0-9]{0,18}', fields[4]) and
+             (fields[5] == 'q4_0' or k == 2 and fields[5] == 'q4_1'), 'invalid index row')
+        size = int(fields[4])
+        need(sector(size) and offset + size <= length, 'invalid index extent')
+        if not e and not k:
+            layers.append(dict(offset=offset, experts=ne, sizes=[]))
+        if not e:
+            layers[l]['sizes'].append(size)
+        need(layers[l]['sizes'][k] == size, 'inconsistent expert strides')
+        offset += size
+    need(offset == length, 'index/image length mismatch')
+    return layers
+
+
+def repack(model, folder):
+    binary = Path(__file__).absolute().with_name('k3-repack')
+    with regular(binary):
+        subprocess.run([binary, f'/proc/self/fd/{model.fileno()}'], pass_fds=(model.fileno(),),
+                       cwd=folder, env={'PATH':'/usr/sbin:/usr/bin', 'GGML_SPACEMIT_BACKEND':'1'}, check=True)
+
+
+def legacy(dev, ident):
+    folder = Path(dev['legacy_dir'])
+    # The old stamp identifies the packed artifact, NOT the original GGUF.
+    with regular(folder/'resident.image') as f:
+        stamp = f.read(4097)
+    match = re.fullmatch(r'([1-9][0-9]*):([0-9]+):([^:\r\n]+):([^:\r\n]+):(' + BDF +
+                         r'):([0-9]+):([0-9]+)\n?', stamp.decode('ascii'))
+    need(match and len(stamp) <= 4096 and match[5] == dev['bdf'], 'legacy installation record mismatch')
+    off, size = map(int, match.group(6, 7))
+    need(sector(off) and sector(size) and size and int(match[2]) == size and
+         dev['start'] <= off and off + size <= dev['end'], 'legacy range mismatch')
+    with regular(folder/'checksums.sha256') as f:
+        sums = {}
+        for line in f:
+            entry = re.fullmatch(rb'([0-9a-f]{64}) [ *](.+)\n?', line.rstrip(b'\n'))
+            need(entry, 'invalid original checksum list')
+            name = entry[2].decode()
+            need(name not in sums, 'duplicate checksum')
+            sums[name] = entry[1].decode()
+    need('expert.bin' in sums and 'index.tsv' in sums, 'missing trusted artifact checksums')
+    with regular(folder/'index.tsv') as f:
+        need(os.fstat(f.fileno()).st_size <= 4 << 20, 'oversize legacy index')
+        data = f.read()
+    need(hashlib.sha256(data).hexdigest() == sums['index.tsv'], 'legacy index digest mismatch')
+    layers = parse_index(data, size)
+    # Metadata cannot measure resident bytes. Require a separately authorized
+    # root assertion about BOTH the input and the still-resident installation.
+    receipt = dev.get('legacy_enrollment')
+    need(isinstance(receipt, dict), 'missing legacy_enrollment: need trusted GGUF identity and resident range attestation; no repack or scan')
+    need(receipt.get('basis') in ('installation-record', 'admin-attestation'), 'unknown legacy enrollment basis')
+    expected = dict(serial=dev['serial'], eui=dev['eui'], bdf=dev['bdf'], offset=off, bytes=size,
+                    stamp_sha256=hashlib.sha256(stamp).hexdigest(), image_sha256=sums['expert.bin'],
+                    index_sha256=sums['index.tsv'], **ident)
+    need(all(type(receipt.get(k)) is type(v) and receipt[k] == v for k, v in expected.items()),
+         'legacy enrollment differs from device, artifacts, interval or GGUF identity')
+    sha = receipt.get('model_sha256')
+    need(isinstance(sha, str) and re.fullmatch(HASH, sha), 'missing trusted source GGUF digest')
+    key = dev.get('legacy_model_checksum_entry')
+    if key is not None:
+        need(key.endswith('.gguf') and sums.get(key) == sha, 'original installation model checksum mismatch')
+    return off, size, sums['expert.bin'], layers, sha
+
+
+def open_device(dev, write):
+    by_id = Path('/dev/disk/by-id') / ('nvme-eui.' + dev['eui'])
+    fd = os.open(by_id, os.O_EXCL | (os.O_RDWR if write else os.O_RDONLY))
+    try:
+        st = os.fstat(fd)
+        need(stat.S_ISBLK(st.st_mode), 'not a block device')
+        major_minor = f'{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}'
+        sysdev = Path('/sys/dev/block', major_minor).resolve(strict=True)
+        pci = Path('/sys/bus/pci/devices', dev['bdf']).resolve(strict=True)
+        need(pci/'nvme' in sysdev.parents and (pci/'driver').resolve(strict=True).name == 'nvme' and
+             (sysdev/'nsid').read_text().strip() == '1' and
+             (sysdev/'wwid').read_text().strip() == 'eui.' + dev['eui'] and
+             (sysdev/'device/serial').read_text().strip() == dev['serial'], 'live NVMe identity mismatch')
+        # The runtime binds the whole PCI function. Sibling namespaces are unsafe too.
+        namespaces = [p for p in Path('/sys/class/block').iterdir() if pci in p.resolve(strict=True).parents]
+        need(namespaces == [Path('/sys/class/block')/sysdev.name] and not (sysdev/'partition').exists() and
+             not any((sysdev/'holders').iterdir()), 'partitions, sibling namespaces or holders present')
+        sector_size, = struct.unpack('=I', fcntl.ioctl(fd, 0x1268, bytes(4)))  # BLKSSZGET
+        capacity, = struct.unpack('=Q', fcntl.ioctl(fd, 0x80081272, bytes(8)))  # BLKGETSIZE64
+        need(sector_size == 512 and dev['end'] <= capacity, 'sector size or capacity mismatch')
+        need(all(line.split()[2] != major_minor for line in Path('/proc/self/mountinfo').read_text().splitlines()) and
+             len(Path('/proc/swaps').read_text().splitlines()) == 1, 'mounted disk or active swap')
+        # Probe the opened object, never a second lookup of the caller's target.
+        signatures = subprocess.check_output(['/usr/sbin/wipefs', '--no-act', '--noheadings', '--output', 'TYPE',
+                                               f'/proc/self/fd/{fd}'], pass_fds=(fd,))
+        need(not signatures.strip(), 'disk contains filesystem or partition signature')
+        return os.fdopen(fd, 'r+b' if write else 'rb', buffering=0)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def matches_target(d, target):
+    if target in ('auto', '专用SSD', d['eui'], d['bdf'], d['serial']):
+        return True
+    if target.startswith('/dev/'):
+        a = os.stat(target)
+        b = os.stat('/dev/disk/by-id/nvme-eui.' + d['eui'])
+        return stat.S_ISBLK(a.st_mode) and stat.S_ISBLK(b.st_mode) and a.st_rdev == b.st_rdev
+    return False
+
+
+def lock_device(stack, d):
+    f = stack.enter_context(regular(d['lock']))
+    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def register_disk(target, dedicated):
+    match = re.fullmatch(r'/dev/disk/by-id/nvme-eui\.([0-9a-f]{16})', target)
+    need(match, 'select an explicit whole disk: /dev/disk/by-id/nvme-eui.<16 hex digits>')
+    path = Path(target)
+    st = path.stat()
+    need(stat.S_ISBLK(st.st_mode), 'target is not a block device')
+    devno = f'{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}'
+    sysdev = Path('/sys/dev/block', devno).resolve(strict=True)
+    bdf = next((p.name for p in sysdev.parents if re.fullmatch(BDF, p.name)), None)
+    need(bdf is not None, 'expected a PCI NVMe controller')
+    eui = match[1]
+    serial = (sysdev / 'device/serial').read_text().strip()
+    fd = os.open(path, os.O_RDONLY | os.O_EXCL)
+    try:
+        capacity, = struct.unpack('=Q', fcntl.ioctl(fd, 0x80081272, bytes(8)))
+    finally:
+        os.close(fd)
+    need(sector(capacity) and capacity > 0, 'invalid device capacity')
+    need((sysdev/'nsid').read_text().strip() == '1' and
+         (sysdev/'wwid').read_text().strip() == 'eui.' + eui and
+         not (sysdev/'partition').exists() and
+         not any((sysdev/'holders').iterdir()), 'unexpected namespace identity or holders')
+    namespaces = [p for p in Path('/sys/class/block').iterdir()
+                  if Path('/sys/bus/pci/devices', bdf).resolve(strict=True) in p.resolve(strict=True).parents]
+    need(namespaces == [Path('/sys/class/block') / sysdev.name], 'sibling namespaces present')
+    need(all(line.split()[2] != f'{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}'
+             for line in Path('/proc/self/mountinfo').read_text().splitlines()) and
+         len(Path('/proc/swaps').read_text().splitlines()) == 1, 'mounted disk or active swap')
+    signatures = subprocess.check_output(['/usr/sbin/wipefs', '--no-act', '--noheadings', '--output', 'TYPE', target])
+    need(not signatures.strip(), 'disk contains filesystem or partition signature')
+    trusted_dir(POLICY.parent.parent)
+    POLICY.parent.mkdir(mode=0o700, exist_ok=True)
+    trusted_dir(POLICY.parent)
+    with ExitStack() as stack:
+        guard = stack.enter_context(directory_fd(POLICY.parent))
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if POLICY.exists():
+            with regular(POLICY, private=True) as f:
+                policy = json.load(f, object_pairs_hook=unique)
+        else:
+            policy = dict(version=1, devices=[])
+        validate(policy)
+        active = policy['devices']
+        offline = policy.setdefault('offline_devices', [])
+        known = [d for d in active + offline if d['eui'] == eui]
+        need(len(known) <= 1, 'duplicate device identity')
+        if known:
+            d = known[0]
+            need(d['serial'] == serial and d['bdf'] == bdf, 'registered disk identity or PCI slot changed')
+        else:
+            lock = POLICY.parent / f'nvme-{eui}.lock'
+            d = dict(serial=serial, eui=eui, bdf=bdf, lock=str(lock), start=0, end=capacity, allocations=[])
+            fd = os.open(lock, os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+            os.close(fd)
+        d.update(start=0, end=capacity)
+        lock_device(stack, d)
+        stack.enter_context(open_device(d, False))
+        for previous in active[:]:
+            if previous['bdf'] == bdf and previous['eui'] != eui:
+                active.remove(previous)
+                offline.append(previous)
+        if d in offline:
+            offline.remove(d)
+        if d not in active:
+            active.append(d)
+        if dedicated:
+            d['exclusive_host_2m_pages'] = 2192
+            if not (Path('/sys/bus/pci/devices') / bdf / 'iommu_group').exists():
+                d.update(allow_noiommu=True, exclusive_host_enable_noiommu=True)
+        validate(policy)
+        publish(POLICY, policy)
+    return f'registered {target}: {capacity} bytes, {len(d["allocations"])} allocations'
+
+
+def prepare(path, target, adopt, force=False):
+    if force:
+        need(not adopt and target not in ('auto', '专用SSD'), '--force requires an explicit --target and fresh installation')
+    path = Path(path).absolute()
+    trusted_dir(POLICY.parent)
+    with ExitStack() as stack:
+        # A stable directory inode serializes all devices across policy renames.
+        guard = stack.enter_context(directory_fd(POLICY.parent))
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with regular(POLICY, private=True) as f:
+            policy = json.load(f, object_pairs_hook=unique)
+        validate(policy)
+        devices = [d for d in policy['devices'] if matches_target(d, target)]
+        need(devices and (len(devices) == 1 or target in ('auto', '专用SSD')), 'target not uniquely authorized')
+        model = stack.enter_context(regular(path))
+        st = os.fstat(model.fileno())
+        ident = identity(st)
+        need(min(ident.values()) >= 0, 'unsupported model stat')
+        need(os.pread(model.fileno(), 4, 0) == b'GGUF', 'not a GGUF')
+        ready = [(d,a) for d in devices for a in d['allocations'] if a['status'] == 'ready']
+        cached = {a['model_sha256'] for _,a in ready if all(a.get(k) == v for k,v in ident.items())}
+        need(len(cached) <= 1, 'conflicting trusted model hashes')
+        old = [d for d in devices if 'legacy_dir' in d]
+        sha = next(iter(cached), None)
+        if sha is None and not (old or adopt):
+            sha = digest_range(model, 0, st.st_size)
+
+        def unchanged():
+            need(identity(os.fstat(model.fileno())) == ident == identity(path.lstat()), 'model changed')
+
+        def finish(d, a):
+            unchanged()
+            image = {k: d[k] for k in ('serial', 'eui', 'bdf')}
+            image.update({k:a[k] for k in ('id', 'offset', 'bytes')})
+            manifest = dict(version=1, layout='spacemit-ime2-v1', image=image, layers=a['layers'],
+                            model=dict(sha256=sha, size=st.st_size, mtime_ns=st.st_mtime_ns))
+            publish(Path(str(path) + '.k3.json'), manifest, 0o644)
+            return a['id']
+
+        for d,a in ready:
+            if a['model_sha256'] == sha and 'layers' in a:
+                lock_device(stack, d)
+                with open_device(d, False):
+                    return finish(d, a)
+
+        known = [(d,a) for d,a in ready if a['model_sha256'] == sha]
+        if old or adopt or known:
+            # Never fall through to repacking/writing on incomplete legacy evidence.
+            need(len(old) == 1, 'need one policy-bound original installation directory')
+            d = old[0]
+            lock_device(stack, d)
+            off, size, image_hash, layers, enrolled_sha = legacy(d, ident)
+            need(sha is None or sha == enrolled_sha, 'conflicting cached GGUF digest')
+            sha = enrolled_sha
+            known = [(dd, a) for dd, a in ready if a['model_sha256'] == sha]
+            matches = [a for a in d['allocations'] if a['offset'] < off+size and off < a['offset']+a['bytes']]
+            if matches:
+                need(len(matches) == 1 and (d,matches[0]) in known and
+                     (matches[0]['offset'], matches[0]['bytes']) == (off,size), 'legacy allocation conflict')
+                a = matches[0]
+            else:
+                need(not known, 'conflicting existing model allocation')
+                a = dict(id=str(uuid.uuid4()), offset=off, bytes=size, model_sha256=sha)
+                d['allocations'].append(a)
+            # Check live device identity only; do not claim a fresh readback.
+            stack.enter_context(open_device(d, False))
+            a['legacy_basis'] = d['legacy_enrollment']['basis']
+        else:
+            folder = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=STAGING)))
+            repack(model, folder)
+            packed = stack.enter_context((folder/'expert.bin').open('rb'))
+            size = os.fstat(packed.fileno()).st_size
+            need(sector(size) and size > 0, 'invalid packed length')
+            layers = parse_index((folder/'index.tsv').read_bytes(), size)
+            for d in devices:
+                off = first_fit(d['start'], d['end'], [(a['offset'],a['offset']+a['bytes']) for a in d['allocations']], size)
+                if off is not None:
+                    break
+            else:
+                raise ValueError('no authorized free interval large enough')
+            lock_device(stack, d)
+            disk = stack.enter_context(open_device(d, True))
+            # Fail closed on unregistered data (e.g. an inventory missing a legacy interval).
+            grant = d.pop('replace_once', None)
+            if grant is None and not force:
+                need(all(not buf.strip(b'\x00') for buf in blocks(disk, off, size)),
+                     'selected interval is not blank; to overwrite this extent, use --force with an explicit --target')
+            elif grant is not None:
+                need(grant == {'offset': off, 'bytes': size, 'serial': d['serial']},
+                     'one-time replacement must match this exact device and extent')
+            print(f"INSTALL serial={d['serial']} offset={off} bytes={size} replacement={force or grant is not None}", flush=True)
+            unchanged()
+            a = dict(id=str(uuid.uuid4()), offset=off, bytes=size, model_sha256=sha, status='pending')
+            d['allocations'].append(a)
+            publish(POLICY, policy)
+            h = hashlib.sha256()
+            pos = off
+            for buf in blocks(packed, 0, size):
+                need(os.pwrite(disk.fileno(), buf, pos) == len(buf), 'short image write')
+                h.update(buf)
+                pos += len(buf)
+            os.fsync(disk.fileno())
+            if stat.S_ISBLK(os.fstat(disk.fileno()).st_mode):
+                fcntl.ioctl(disk.fileno(), 0x1261)  # BLKFLSBUF: drop cached blocks before verifying
+            image_hash = h.hexdigest()
+            verify(disk, off, size, image_hash)
+        unchanged()
+        a.update(ident, status='ready', image_sha256=image_hash, layers=layers)
+        publish(POLICY, policy)
+        return finish(d, a)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('-m', metavar='GGUF')
+    mode.add_argument('--register-ssd', action='store_true', help='register an explicit dedicated NVMe')
+    parser.add_argument('--target', required=True, help='explicit device path, auto, or policy selector')
+    parser.add_argument('--adopt', action='store_true', help='only adopt/reuse; never write an image')
+    parser.add_argument('--dedicated', action='store_true', help='dedicated trusted K3 host only; authorize managed hugepages and no-IOMMU when required')
+    parser.add_argument('--force', action='store_true', help='overwrite unregistered bytes in the selected model extent')
+    args = parser.parse_args()
+    try:
+        need(os.geteuid() == 0, 'requires root')
+        if args.register_ssd:
+            need(not args.adopt and not args.force, 'registration cannot use --adopt or --force')
+            print(register_disk(args.target, args.dedicated))
+        else:
+            need(not args.dedicated, '--dedicated requires --register-ssd')
+            print(prepare(args.m, args.target, args.adopt, args.force))
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+        sys.exit(f'prepare stopped: {exc}')
+
+
+if __name__ == '__main__':
+    main()

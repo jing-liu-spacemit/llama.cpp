@@ -1,6 +1,9 @@
 #include "llama-moe-stream.h"
 
 #include "llama-impl.h"
+#ifdef LLAMA_MOE_STREAM_K3
+#include "llama-moe-stream-k3.h"
+#endif
 
 #include "ggml-backend.h"
 
@@ -222,6 +225,21 @@ ggml_tensor * llama_moe_stream::create_cache_tensor(
     return cache;
 }
 
+void llama_moe_stream::prepare_k3(const std::vector<std::string> & paths) {
+#ifdef LLAMA_MOE_STREAM_K3
+    k3 = std::make_unique<llama_moe_stream_k3>(paths.at(0));
+    for (const auto & sl : layers) {
+        if (!sl) {
+            throw std::runtime_error("missing expert layer in the prepacked image");
+        }
+        k3->validate_layer(*sl);
+    }
+#else
+    GGML_UNUSED(paths);
+    throw std::runtime_error("K3 SPDK streaming requires a Linux build with GGML_SPACEMIT enabled");
+#endif
+}
+
 void llama_moe_stream::alloc_bufs(bool no_alloc) {
     for (auto & [buft, ctx_ptr] : ctxs) {
         ggml_context * ctx = ctx_ptr.get();
@@ -229,6 +247,12 @@ void llama_moe_stream::alloc_bufs(bool no_alloc) {
             continue;
         }
 
+#ifdef LLAMA_MOE_STREAM_K3
+        if (k3 && !no_alloc) {
+            k3->alloc_bufs(buft, ctx, bufs);
+            continue;
+        }
+#endif
         ggml_backend_buffer_t buf;
         if (no_alloc) {
             buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer
@@ -250,6 +274,18 @@ void llama_moe_stream::alloc_bufs(bool no_alloc) {
 }
 
 void llama_moe_stream::open_files(const std::vector<std::string> & paths) {
+    // one token drives ~one remap per streamed layer, so decaying every 64 tokens is
+    //   64 * n_streamed_layers remap calls (computed once here, off the hot path)
+    int64_t n_streamed = 0;
+    for (const auto & sl : layers) {
+        n_streamed += sl != nullptr;
+    }
+    hot_decay_interval = MOE_STREAM_HOT_DECAY_TOKENS * n_streamed;
+#ifdef LLAMA_MOE_STREAM_K3
+    if (k3) {
+        return; // DMA reads the packed image, not the logical GGUF slabs
+    }
+#endif
     for (const auto & path : paths) {
         if (path.empty()) {
             throw std::runtime_error("MoE expert streaming requires a file-based model (not a stream/file descriptor)");
@@ -287,14 +323,6 @@ void llama_moe_stream::open_files(const std::vector<std::string> & paths) {
     if (use_direct_io) {
         LLAMA_LOG_INFO("%s: MoE expert streaming uses O_DIRECT (page cache bypassed)\n", __func__);
     }
-
-    // one token drives ~one remap per streamed layer, so decaying every 64 tokens is
-    //   64 * n_streamed_layers remap calls (computed once here, off the hot path)
-    int64_t n_streamed = 0;
-    for (const auto & sl : layers) {
-        n_streamed += sl != nullptr;
-    }
-    hot_decay_interval = MOE_STREAM_HOT_DECAY_TOKENS * n_streamed;
 }
 
 // spawn the I/O thread pool on first use (from the remap callback, under mtx)
@@ -314,8 +342,14 @@ void llama_moe_stream::start_workers_locked() {
 void llama_moe_stream::worker_loop() {
     // page-aligned staging (Metal private buffers require page-aligned source + page-multiple
     // length; O_DIRECT needs the extra head/tail slack for its aligned reads)
-    uint8_t * staging = (uint8_t *) moe_aligned_alloc(max_nb_expert + 2*MOE_STREAM_DIRECT_ALIGN);
-    GGML_ASSERT(staging != nullptr);
+    uint8_t * staging = nullptr;
+#ifdef LLAMA_MOE_STREAM_K3
+    if (!k3)
+#endif
+    {
+        staging = (uint8_t *) moe_aligned_alloc(max_nb_expert + 2*MOE_STREAM_DIRECT_ALIGN);
+        GGML_ASSERT(staging != nullptr);
+    }
 
     std::unique_lock<std::mutex> lk(mtx);
     while (true) {
@@ -339,13 +373,20 @@ void llama_moe_stream::worker_loop() {
         lk.unlock();
 
         bool ok = true;
-        for (const auto & wt : sl.weights) {
-            const uint8_t * data = llama_moe_stream_pread(*files[wt.file_idx], staging, wt.nb_expert, wt.offs + (size_t) w.expert*wt.nb_expert, use_direct_io);
-            if (data == nullptr) {
-                ok = false;
-                break;
+#ifdef LLAMA_MOE_STREAM_K3
+        if (k3) {
+            ok = k3->load(sl, w.expert, w.slot);
+        } else
+#endif
+        {
+            for (const auto & wt : sl.weights) {
+                const uint8_t * data = llama_moe_stream_pread(*files[wt.file_idx], staging, wt.nb_expert, wt.offs + (size_t) w.expert*wt.nb_expert, use_direct_io);
+                if (data == nullptr) {
+                    ok = false;
+                    break;
+                }
+                ggml_backend_tensor_set(wt.cache, data, (size_t) w.slot*wt.nb_expert, wt.nb_expert);
             }
-            ggml_backend_tensor_set(wt.cache, data, (size_t) w.slot*wt.nb_expert, wt.nb_expert);
         }
 
         lk.lock();

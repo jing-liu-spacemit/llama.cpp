@@ -2794,14 +2794,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             params.moe_stream = true;
             size_t pos = 0;
+            if (value.empty() || value[0] < '0' || value[0] > '9') { throw std::invalid_argument("expected an unsigned cache size"); }
             const uint64_t n = std::stoull(value, &pos);
             std::string suffix = value.substr(pos);
             for (auto & c : suffix) {
-                c = std::tolower(c);
+                c = std::tolower(static_cast<unsigned char>(c));
             }
             if (suffix == "s" || suffix == "slot" || suffix == "slots") {
+                if (n > UINT32_MAX) { throw std::out_of_range("expert slot count"); }
+                params.moe_stream_budget = 0;
                 params.moe_stream_slots = n;
             } else if (suffix.empty() || suffix == "g" || suffix == "gb" || suffix == "gib") {
+                if (n > (UINT64_MAX >> 30)) { throw std::out_of_range("expert cache budget"); }
+                params.moe_stream_slots = 0;
                 params.moe_stream_budget = n * 1024ull * 1024ull * 1024ull;
             } else {
                 throw std::invalid_argument("invalid value");

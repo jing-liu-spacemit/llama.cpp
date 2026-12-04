@@ -73,6 +73,15 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 find_package(Threads REQUIRED)
 target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
 
+option(LLAMA_K3_SPDK "Enable native K3 SPDK expert streaming" OFF)
+if (LLAMA_K3_SPDK AND GGML_SPACEMIT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_subdirectory(../provider ${CMAKE_CURRENT_BINARY_DIR}/k3-runtime)
+    target_compile_definitions(ggml-spacemit PRIVATE GGML_SPACEMIT_DEFAULT_ENABLED)
+    target_sources(llama PRIVATE llama-moe-stream-k3.cpp)
+    target_compile_definitions(llama PRIVATE LLAMA_MOE_STREAM_K3)
+    target_link_libraries(llama PRIVATE k3-runtime)
+endif()
+
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_definitions(llama PRIVATE LLAMA_BUILD)

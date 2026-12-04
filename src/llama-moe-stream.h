@@ -31,6 +31,7 @@
 // one context can evict slots referenced by the other's in-flight graph.
 
 struct llama_moe_stream;
+struct llama_moe_stream_k3;
 
 enum llama_moe_stream_slot_state : uint8_t {
     LLAMA_MOE_STREAM_SLOT_EMPTY    = 0,
@@ -45,6 +46,8 @@ struct llama_moe_stream_weight {
     uint16_t file_idx  = 0; // GGUF split file index
     size_t   offs      = 0; // file offset of the full exps tensor data
     size_t   nb_expert = 0; // bytes per expert slab
+    int      role = -1;          // packed image order: gate, up, down
+    size_t   packed_stride = 0;  // physical bytes; not ggml's logical nb[2]
 };
 
 struct llama_moe_stream_layer;
@@ -140,6 +143,10 @@ struct llama_moe_stream {
 
     void print_stats() const;
 
+    void prepare_k3(const std::vector<std::string> & paths);
+#ifdef LLAMA_MOE_STREAM_K3
+    std::unique_ptr<llama_moe_stream_k3> k3;
+#endif
     bool use_direct_io = false; // O_DIRECT streaming reads (LLAMA_MOE_STREAM_DIRECT), no page cache
 
     llama_files files; // privately reopened GGUF files, same indices as the loader's

@@ -1,134 +1,129 @@
-# llama.cpp
+# K3 上使用 llama.cpp 运行 MoE 模型
 
-![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
+本指南介绍如何在 SpacemiT K3 板上编译本分支、登记专用 NVMe SSD、准备受支持的 GGUF 模型，并使用原生 llama 命令运行。
 
-<div align="center">
+## 1. 编译
 
-<b>LLM inference in C/C++</b>
-
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?filter=v*&color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v0)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
-
-[ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
-
-</div>
-
-## Quick start
-
-A few options to get `llama.cpp` installed on your machine:
+在 K3 Bianbu 板上安装构建工具和磁盘识别开发包：
 
 ```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
+sudo apt-get install build-essential cmake pkg-config python3 libblkid-dev
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+还需要已安装的 SpacemiT 运行库，以及相互匹配的 SPDK/DPDK 头文件、pkg-config 文件和静态库。以下按 SpacemiT 运行库安装在 `/usr`、SPDK pkg-config 文件安装在 `/usr/local/lib/pkgconfig` 编写；位置不同请相应调整。
 
-Once installed:
-
-```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+```bash
+export SPERT_DIR=/usr
+export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+pkg-config --modversion spdk_nvme spdk_env_dpdk spdk_syslibs blkid
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Built-in web UI against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Built-in web UI against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+在仓库根目录首次配置并编译：
 
-## Description
+```bash
+cmake -B build \
+    -DLLAMA_K3_SPDK=ON \
+    -DGGML_SPACEMIT=ON \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_CPU_RISCV64_SPACEMIT=ON \
+    -DGGML_CPU_REPACK=OFF \
+    -DLLAMA_OPENSSL=OFF \
+    -DGGML_RVV=ON \
+    -DGGML_RV_ZVFH=ON \
+    -DGGML_RV_ZFH=ON \
+    -DGGML_RV_ZICBOP=ON \
+    -DGGML_RV_ZIHINTPAUSE=ON \
+    -DGGML_RV_ZBA=ON \
+    -DCMAKE_TOOLCHAIN_FILE=${PWD}/cmake/riscv64-spacemit-linux-gnu-gcc.cmake \
+    -DCMAKE_INSTALL_PREFIX=build/installed
 
-The main goal of `llama.cpp` is to enable LLM (and VLM) inference with minimal setup and state-of-the-art performance on
-a wide range of hardware - locally and in the cloud.
+cmake --build build --parallel $(nproc) --config Release
+```
 
-- Plain C/C++ implementation without any dependencies
-- Apple silicon is a first-class citizen - optimized via ARM NEON, Accelerate and Metal frameworks
-- AVX, AVX2, AVX512 and AMX support for x86 architectures
-- RVV, ZVFH, ZFH, ZICBOP and ZIHINTPAUSE support for RISC-V architectures
-- 1.5-bit, 2-bit, 3-bit, 4-bit, 5-bit, 6-bit, and 8-bit integer quantization for faster inference and reduced memory use
-- Custom CUDA kernels for running LLMs on NVIDIA GPUs (support for AMD GPUs via HIP and Moore Threads GPUs via MUSA)
-- Vulkan and SYCL backend support
-- CPU+GPU hybrid inference to partially accelerate models larger than the total VRAM capacity
+新建的构建目录中 `GGML_BACKEND_DL` 默认关闭。确认程序已生成：
 
-The `llama.cpp` project is build on top of the [ggml](https://github.com/ggml-org/ggml) library.
+```bash
+ls -l build/bin/llama-k3-prepare build/bin/llama-cli build/bin/llama-server build/bin/llama-bench
+```
 
-## Supported backends
+## 2. 登记专用 SSD
 
-| Backend | Target devices |
-| --- | --- |
-| [BLAS](docs/build.md#blas-build) | All |
-| [BLIS](docs/backend/BLIS.md) | All |
-| [CANN](docs/build.md#cann) | Huawei Ascend NPU |
-| [CUDA](docs/build.md#cuda) | Nvidia GPU |
-| [HIP](docs/build.md#hip) | AMD GPU |
-| [Hexagon](docs/backend/snapdragon/README.md) | Snapdragon |
-| [IBM zDNN](docs/backend/zDNN.md) | IBM Z & LinuxONE |
-| [MUSA](docs/build.md#musa) | Moore Threads GPU |
-| [Metal](docs/build.md#metal-build) | Apple Silicon |
-| [OpenCL](docs/backend/OPENCL.md) | Adreno GPU |
-| [OpenVINO [In Progress]](docs/backend/OPENVINO.md) | Intel CPUs, GPUs, and NPUs |
-| [RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) | All |
-| [SYCL](docs/backend/SYCL.md) | Intel GPU |
-| [VirtGPU](docs/backend/VirtGPU.md) | VirtGPU APIR |
-| [Vulkan](docs/build.md#vulkan) | GPU |
-| [WebGPU](docs/build.md#webgpu) | All |
-| [ZenDNN](docs/build.md#zendnn) | AMD CPU |
+先确认目标盘不是系统盘，并选择整块 NVMe 的稳定 EUI 路径：
 
-## Documentation
+```bash
+lsblk -o NAME,TYPE,SIZE,SERIAL,WWN,MOUNTPOINTS
+ls -l /dev/disk/by-id/nvme-eui.*
+SSD=/dev/disk/by-id/nvme-eui.<替换为目标盘的16位EUI>
+```
 
-#### Tools
+首次登记时，专用且可信的 K3 主机可明确启用专用主机设置：
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [GBNF grammars](grammars/README.md)
+```bash
+sudo ./build/bin/llama-k3-prepare --register-ssd --dedicated --target "$SSD"
+```
 
-#### Development
+普通专用盘不需要 `--dedicated`：
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+```bash
+sudo ./build/bin/llama-k3-prepare --register-ssd --target "$SSD"
+```
 
-## Contributing
+登记会创建或更新 `/etc/llama-k3/storage.json`，读取设备身份和容量，保留已有分配，不格式化、不清空或重写 SSD。`--dedicated` 会为独占可信主机登记 2192 个 2 MiB 大页，并在无 IOMMU 时授权运行期临时启用 VFIO 无隔离模式；DMA 可访问主机内存，绝不能用于共享主机或不可信设备。重复登记保留原有模型分配；换回原设备并重新登记时会恢复离线分配记录。
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+**保留 `/etc/llama-k3/storage.json`。** 删除它会丢失原模型区间的授权账本；SSD 上的数据不会自动重新登记。
 
-## Acknowledgements
+## 3. 准备模型
 
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+当前准备工具支持本分支适配的 Qwen3-30B-A3B GGUF。设置 GGUF 路径并准备模型：
+
+```bash
+MODEL=/root/Qwen3-30B-A3B-Instruct-2507-Q4_0.gguf
+sudo ./build/bin/llama-k3-prepare -m "$MODEL" --target "$SSD"
+```
+
+成功后会在原始 GGUF 旁生成 `${MODEL}.k3.json`。在同一块 SSD 上准备其他模型时，保持 `SSD` 不变，只更换 `MODEL`：
+
+```bash
+MODEL=/实际路径/第二个模型.gguf
+sudo ./build/bin/llama-k3-prepare -m "$MODEL" --target "$SSD"
+```
+
+工具会避开账本中已有的分配。若新模型所选区间含未登记数据，默认停止；确认允许覆盖当前所选区间后，才加 `--force`。它不能用于 `--target auto`，也不能覆盖账本中已登记的模型区间：
+
+```bash
+sudo ./build/bin/llama-k3-prepare -m "$MODEL" --target "$SSD" --force
+```
+
+## 4. 运行模型
+
+先检查 CLI 实际加载的 llama 库：
+
+```bash
+ldd ./build/bin/llama-cli | grep libllama.so
+```
+
+若显示的路径位于当前 `build/bin`，无需设置 `LD_LIBRARY_PATH`。若错误地加载了系统其他版本的 llama 库，在仓库根目录运行以下命令，再从同一终端启动 CLI、server 或 bench：
+
+```bash
+export LD_LIBRARY_PATH="$PWD/build/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+以下命令沿用 K3 AI 文档中的 CLI 参数，`MODEL` 使用已准备模型的原始 GGUF 路径：
+
+```bash
+MODEL=/root/Qwen3-30B-A3B-Instruct-2507-Q4_0.gguf
+./build/bin/llama-cli -m "$MODEL" -t 8 --no-mmap -c 15360
+```
+
+启动 server：
+
+```bash
+./build/bin/llama-server -m "$MODEL" -t 8 --host 127.0.0.1 --port 8080 \
+    --ctx-size 15360 --n-gpu-layers 0 --batch-size 512 --metrics --no-mmap
+```
+
+运行基准：
+
+```bash
+./build/bin/llama-bench -m "$MODEL" -t 8 -lm none -fa 1 -p 64 -n 64
+```

@@ -85,6 +85,7 @@ struct llama_model_loader {
 
     bool use_mmap = false;
     bool use_direct_io = false;
+    bool k3_stream = false; // resolved once by the file-model loader
     bool check_tensors;
     bool no_alloc;
     bool load_mtp;

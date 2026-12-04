@@ -950,7 +950,11 @@ static const char * ggml_backend_spacemit_reg_get_name(ggml_backend_reg_t reg) {
 
 static bool ggml_spacemit_disabled(void) {
     const char * str = getenv("GGML_SPACEMIT_BACKEND");
+#ifdef GGML_SPACEMIT_DEFAULT_ENABLED
+    return str != nullptr && strcmp(str, "1") != 0;
+#else
     return str == nullptr || strcmp(str, "1") != 0;
+#endif
 }
 
 static size_t ggml_backend_spacemit_reg_get_device_count(ggml_backend_reg_t reg) {

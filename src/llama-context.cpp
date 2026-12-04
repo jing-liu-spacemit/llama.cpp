@@ -1592,7 +1592,8 @@ void llama_context::set_warmup(bool value) {
 
     // no scheduler reserve needed because warmups are usually with small batches
 
-    cparams.warmup = value;
+    // A streamed cache cannot route a warmup token through all experts at once.
+    cparams.warmup = value && !model.moe_stream();
 }
 
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
