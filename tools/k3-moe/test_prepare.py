@@ -11,6 +11,7 @@ import sys
 from unittest.mock import patch
 
 TOOL = Path(__file__).with_name('llama-k3-prepare')
+MANIFEST = '.k3-tensor.json'
 
 class Allocation(unittest.TestCase):
     def test_pending_and_ready_are_both_occupied(self):
@@ -24,8 +25,10 @@ class Allocation(unittest.TestCase):
     def test_cli_register_and_dedicated_contract(self):
         result = subprocess.run([str(TOOL), '--help'], text=True, capture_output=True)
         self.assertEqual(result.returncode, 0)
-        for option in ('--register-ssd', '--dedicated', '--force'):
+        for option in ('--register-ssd', '--dedicated', '--force', '--rebuild'):
             self.assertIn(option, result.stdout)
+        for gone in ('--adopt', '--raw', '--tensor-major', '--interleaved'):
+            self.assertNotIn(gone, result.stdout)
         result = subprocess.run([str(TOOL), '-m', '/missing.gguf', '--target', 'auto', '--dedicated'],
                                 text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
@@ -55,8 +58,8 @@ class Transaction(unittest.TestCase):
                         start=512, end=7680, lock=str(self.lock), allocations=[])
         self.policy = self.root / 'storage.json'
         self.save()
-        self.raw = bytes([72])*1536
-        self.index = b''.join(f'0\t0\t{k}\t{k*512}\t512\tq4_0\n'.encode() for k in range(3))
+        self.raw = bytes([72])*3072
+        self.index = b''.join(f'0\t{k}\t{k*1024}\t512\t2\tq4_0\n'.encode() for k in range(3))
         self.opens = []
         def device(dev, write):
             self.opens.append(write)
@@ -66,7 +69,7 @@ class Transaction(unittest.TestCase):
             (folder/'index.tsv').write_bytes(self.index)
         self.patch = patch.dict(self.g, POLICY=self.policy, TRUST_ANCHOR=self.root,
                                 OWNER=os.getuid(), open_device=device, repack=repack,
-                                SHAPE=(1,1), STAGING=self.root)
+                                STAGING=self.root)
         self.patch.start()
         self.addCleanup(self.patch.stop)
 
@@ -74,21 +77,24 @@ class Transaction(unittest.TestCase):
         self.policy.write_text(json.dumps(dict(version=1, devices=[self.dev])))
         self.policy.chmod(0o600)
 
-    def prepare(self, adopt=False):
-        return self.g['prepare'](self.model, 'auto', adopt)
+    def prepare(self, force=False, target='auto'):
+        return self.g['prepare'](self.model, target, force)
+
+    def manifest(self):
+        return Path(str(self.model)+MANIFEST)
 
     def test_install_and_reuse(self):
         self.prepare()
         before = self.disk.stat().st_mtime_ns
-        self.assertEqual(self.disk.read_bytes(), bytes(512)+self.raw+bytes(6144))
-        side = Path(str(self.model)+'.k3.json')
-        manifest = json.loads(side.read_text())
-        self.assertEqual(manifest['layers'], [dict(offset=0, experts=1, sizes=[512]*3)])
-        side.unlink()
+        self.assertEqual(self.disk.read_bytes(), bytes(512)+self.raw+bytes(4608))
+        manifest = json.loads(self.manifest().read_text())
+        self.assertEqual(manifest['layout'], 'spacemit-ime2-tensor-v1')
+        self.assertEqual(manifest['layers'], [dict(offset=0, experts=2, sizes=[512]*3)])
+        self.manifest().unlink()
         with patch.dict(self.g, repack=None, digest_range=None):
             self.prepare()
         self.assertEqual(self.disk.stat().st_mtime_ns, before)
-        self.assertEqual(json.loads(side.read_text()), manifest)
+        self.assertEqual(json.loads(self.manifest().read_text()), manifest)
 
     def test_failed_verify_quarantines_range(self):
         with patch.dict(self.g, verify=lambda *args: (_ for _ in ()).throw(ValueError('bad readback'))):
@@ -97,7 +103,7 @@ class Transaction(unittest.TestCase):
         a = json.loads(self.policy.read_text())['devices'][0]['allocations']
         self.assertEqual(a[0]['status'], 'pending')
         self.prepare()
-        self.assertEqual(json.loads(Path(str(self.model)+'.k3.json').read_text())['image']['offset'], 2048)
+        self.assertEqual(json.loads(self.manifest().read_text())['image']['offset'], 3584)
 
     def test_lock_busy(self):
         with self.lock.open() as f:
@@ -106,10 +112,14 @@ class Transaction(unittest.TestCase):
                 self.prepare()
         self.assertFalse(self.opens)
 
-    def test_no_record_no_adopt(self):
-        with self.assertRaises(ValueError):
-            self.prepare(True)
-        self.assertNotIn(True, self.opens)
+    def test_force_overwrites_only_the_selected_extent(self):
+        self.disk.write_bytes(b'X'*8192)
+        self.prepare(True)
+        image = self.disk.read_bytes()
+        off = json.loads(self.manifest().read_text())['image']['offset']
+        self.assertEqual(image[off:off+len(self.raw)], self.raw)
+        self.assertEqual(image[:off], b'X'*off)
+        self.assertEqual(image[off+len(self.raw):], b'X'*(8192-off-len(self.raw)))
 
     def test_reservation_publication_failure_leaves_disk_blank(self):
         with patch.dict(self.g, publish=lambda *args: (_ for _ in ()).throw(OSError('fsync failed'))):
@@ -122,7 +132,7 @@ class Transaction(unittest.TestCase):
         with patch.object(os, 'pwrite', lambda fd, data, off: real_write(fd, bytes(len(data)), off)):
             with self.assertRaisesRegex(ValueError, 'digest mismatch'):
                 self.prepare()
-        self.assertFalse(Path(str(self.model)+'.k3.json').exists())
+        self.assertFalse(self.manifest().exists())
         self.assertEqual(json.loads(self.policy.read_text())['devices'][0]['allocations'][0]['status'], 'pending')
 
     def test_policy_permissions_and_selector(self):
@@ -148,20 +158,6 @@ class Transaction(unittest.TestCase):
             self.prepare()
         self.assertEqual(self.disk.read_bytes(), b'X'*8192)
 
-    def test_corrupt_legacy_sources_stop_without_writes(self):
-        self.legacy()
-        self.enroll_fixture()
-        for name in ('index.tsv', 'checksums.sha256', 'resident.image'):
-            with self.subTest(source=name):
-                path = self.root/name
-                original = path.read_bytes()
-                path.write_bytes(b'!'*len(original))
-                with self.assertRaises(ValueError):
-                    self.prepare(True)
-                path.write_bytes(original)
-        self.assertNotIn(True, self.opens)
-        self.assertEqual(json.loads(self.policy.read_text())['devices'][0]['allocations'], [])
-
     def test_ready_layers_cannot_escape_allocation(self):
         self.prepare()
         self.dev = json.loads(self.policy.read_text())['devices'][0]
@@ -169,71 +165,6 @@ class Transaction(unittest.TestCase):
         self.save()
         with self.assertRaises(ValueError):
             self.prepare()
-
-    def legacy(self):
-        self.dev['legacy_dir'] = str(self.root)
-        self.save()
-        self.disk.write_bytes(bytes(1024)+self.raw+bytes(5632))
-        (self.root/'resident.image').write_text('123:1536:1600000:1600001:0000:01:00.0:1024:1536\n')
-        (self.root/'index.tsv').write_bytes(self.index)
-        (self.root/'checksums.sha256').write_text(''.join(hashlib.sha256(data).hexdigest()+'  '+name+'\n'
-            for data,name in [(self.raw,'expert.bin'),(self.index,'index.tsv')]))
-
-    def enroll_fixture(self):
-        # Synthetic administrator assertion, never available through the CLI.
-        h = lambda data: hashlib.sha256(data).hexdigest()
-        self.dev['legacy_enrollment'] = dict(
-            basis='admin-attestation', serial=self.dev['serial'], eui=self.dev['eui'], bdf=self.dev['bdf'],
-            offset=1024, bytes=len(self.raw), stamp_sha256=h((self.root/'resident.image').read_bytes()),
-            model_sha256=h(self.model.read_bytes()), index_sha256=h(self.index), image_sha256=h(self.raw),
-            **self.g['identity'](self.model.stat()))
-        self.save()
-
-    def test_no_provenance_no_bulk_io_or_publication(self):
-        self.legacy()
-        policy = self.policy.read_bytes()
-        for adopt in (True, False):
-            with patch.dict(self.g, repack=None, blocks=None, verify=None, digest_range=None):
-                with self.assertRaisesRegex(ValueError, 'missing legacy_enrollment'):
-                    self.prepare(adopt)
-        self.assertFalse(self.opens)
-        self.assertEqual(self.policy.read_bytes(), policy)
-        self.assertFalse(Path(str(self.model)+'.k3.json').exists())
-
-    def test_enrolled_adopt_and_reuse_without_bulk_io(self):
-        self.legacy()
-        self.enroll_fixture()
-        before = self.disk.read_bytes()
-        with patch.dict(self.g, repack=None, blocks=None, verify=None, digest_range=None):
-            self.assertEqual(self.prepare(True), self.prepare())
-        self.assertEqual(self.opens, [False, False])
-        self.assertEqual(self.disk.read_bytes(), before)
-        allocation, = json.loads(self.policy.read_text())['devices'][0]['allocations']
-        self.assertEqual(allocation['legacy_basis'], 'admin-attestation')
-        self.assertEqual(allocation['model_sha256'], hashlib.sha256(self.model.read_bytes()).hexdigest())
-
-    def test_legacy_receipt_conflicts(self):
-        self.legacy()
-        self.enroll_fixture()
-        rec = self.dev['legacy_enrollment']
-        for k in rec:
-            with self.subTest(field=k), patch.dict(rec, {k: 'wrong'}):
-                self.save()
-                with self.assertRaises(ValueError):
-                    self.prepare(True)
-                self.assertFalse(self.opens)
-        self.dev['legacy_model_checksum_entry'] = 'original.gguf'
-        self.save()
-        with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
-            self.prepare(True)
-
-    def test_changed_model_cannot_use_enrollment(self):
-        self.legacy()
-        self.enroll_fixture()
-        self.model.write_bytes(b'GGUF-another')
-        with self.assertRaisesRegex(ValueError, 'GGUF identity'):
-            self.prepare()
-        self.assertFalse(self.opens)
 
 if __name__ == '__main__':
     unittest.main()

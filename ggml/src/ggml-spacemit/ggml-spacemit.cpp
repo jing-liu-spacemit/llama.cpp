@@ -980,9 +980,15 @@ static ggml_backend_dev_t ggml_backend_spacemit_reg_get_device(ggml_backend_reg_
 }
 
 static void * ggml_backend_spacemit_get_proc_address(ggml_backend_reg_t reg, const char * name) {
-    return NULL;
     GGML_UNUSED(reg);
-    GGML_UNUSED(name);
+    if (strcmp(name, "ggml_backend_spacemit_expert_stride") == 0) {
+        static const ggml_backend_spacemit_expert_stride_t stride = [](const ggml_tensor * t) -> size_t {
+            const auto * traits = ggml_spacemit_get_optimal_repack_type(t);
+            return traits ? traits->expert_stride(t) : 0;
+        };
+        return reinterpret_cast<void *>(stride);
+    }
+    return nullptr;
 }
 
 static void ggml_spacemit_init(ggml_backend_reg * reg) {

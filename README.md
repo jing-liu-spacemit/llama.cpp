@@ -1,26 +1,22 @@
 # K3 上使用 llama.cpp 运行 MoE 模型
 
-本指南介绍如何在 SpacemiT K3 板上编译本分支、登记专用 NVMe SSD、准备受支持的 GGUF 模型，并使用原生 llama 命令运行。
+本分支把 MoE 专家权重放到专用 NVMe 上，推理时按需读入 DDR 缓存。日常使用只有一条预处理命令，之后的 `llama-cli`、`llama-server`、`llama-bench` 与普通 llama.cpp 完全一致。
 
 ## 1. 编译
 
-在 K3 Bianbu 板上安装构建工具和磁盘识别开发包：
+安装构建依赖和磁盘识别开发包：
 
 ```bash
 sudo apt-get install build-essential cmake pkg-config python3 libblkid-dev
 ```
 
-还需要已安装的 SpacemiT 运行库，以及相互匹配的 SPDK/DPDK 头文件、pkg-config 文件和静态库。以下按 SpacemiT 运行库安装在 `/usr`、SPDK pkg-config 文件安装在 `/usr/local/lib/pkgconfig` 编写；位置不同请相应调整。
+还需要 SpacemiT 运行库，以及匹配的 SPDK/DPDK 头文件、pkg-config 文件和静态库。以下按运行库在 `/usr`、SPDK pkg-config 在 `/usr/local/lib/pkgconfig` 编写：
 
 ```bash
 export SPERT_DIR=/usr
 export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 pkg-config --modversion spdk_nvme spdk_env_dpdk spdk_syslibs blkid
-```
 
-在仓库根目录首次配置并编译：
-
-```bash
 cmake -B build \
     -DLLAMA_K3_SPDK=ON \
     -DGGML_SPACEMIT=ON \
@@ -37,93 +33,74 @@ cmake -B build \
     -DCMAKE_TOOLCHAIN_FILE=${PWD}/cmake/riscv64-spacemit-linux-gnu-gcc.cmake \
     -DCMAKE_INSTALL_PREFIX=build/installed
 
-cmake --build build --parallel $(nproc) --config Release
+cmake --build build --parallel $(nproc)
 ```
 
-新建的构建目录中 `GGML_BACKEND_DL` 默认关闭。确认程序已生成：
+## 2. 登记专用 SSD（只需一次）
 
-```bash
-ls -l build/bin/llama-k3-prepare build/bin/llama-cli build/bin/llama-server build/bin/llama-bench
-```
-
-## 2. 登记专用 SSD
-
-先确认目标盘不是系统盘，并选择整块 NVMe 的稳定 EUI 路径：
+确认目标盘不是系统盘，取整块 NVMe 的稳定 EUI 路径：
 
 ```bash
 lsblk -o NAME,TYPE,SIZE,SERIAL,WWN,MOUNTPOINTS
 ls -l /dev/disk/by-id/nvme-eui.*
-SSD=/dev/disk/by-id/nvme-eui.<替换为目标盘的16位EUI>
+sudo ./build/bin/llama-k3-prepare --register-ssd --dedicated \
+    --target /dev/disk/by-id/nvme-eui.<16位EUI>
 ```
 
-首次登记时，专用且可信的 K3 主机可明确启用专用主机设置：
+独占可信的 K3 主机用 `--dedicated`；共享主机或不可信设备不要加。登记只读取设备身份和容量，不格式化、不清空 SSD，已有模型分配会保留。
 
-```bash
-sudo ./build/bin/llama-k3-prepare --register-ssd --dedicated --target "$SSD"
-```
-
-普通专用盘不需要 `--dedicated`：
-
-```bash
-sudo ./build/bin/llama-k3-prepare --register-ssd --target "$SSD"
-```
-
-登记会创建或更新 `/etc/llama-k3/storage.json`，读取设备身份和容量，保留已有分配，不格式化、不清空或重写 SSD。`--dedicated` 会为独占可信主机登记 2192 个 2 MiB 大页，并在无 IOMMU 时授权运行期临时启用 VFIO 无隔离模式；DMA 可访问主机内存，绝不能用于共享主机或不可信设备。重复登记保留原有模型分配；换回原设备并重新登记时会恢复离线分配记录。
-
-**保留 `/etc/llama-k3/storage.json`。** 删除它会丢失原模型区间的授权账本；SSD 上的数据不会自动重新登记。
+**不要删除 `/etc/llama-k3/storage.json`**：它是模型区间授权账本，删掉后 SSD 上的数据不会自动重新登记。
 
 ## 3. 准备模型
 
-当前准备工具支持本分支适配的 Qwen3-30B-A3B GGUF。设置 GGUF 路径并准备模型：
+一条命令即可，`--target` 可省略（默认使用已登记的专用盘）：
 
 ```bash
-MODEL=/root/Qwen3-30B-A3B-Instruct-2507-Q4_0.gguf
-sudo ./build/bin/llama-k3-prepare -m "$MODEL" --target "$SSD"
+sudo ./build/bin/llama-k3-prepare -m /root/Qwen3-30B-A3B-Instruct-2507-Q4_0.gguf
 ```
 
-成功后会在原始 GGUF 旁生成 `${MODEL}.k3.json`。在同一块 SSD 上准备其他模型时，保持 `SSD` 不变，只更换 `MODEL`：
+安装完成后，模型旁边会生成伴随清单 `模型.gguf.k3-tensor.json`。**推理时不需要任何环境变量或额外参数**，加载器会自动识别清单并启用 SSD 专家流式。
+
+同一块 SSD 上再装其他模型，换 `MODEL` 重复上面的命令；工具会避开已有分配：
 
 ```bash
-MODEL=/实际路径/第二个模型.gguf
-sudo ./build/bin/llama-k3-prepare -m "$MODEL" --target "$SSD"
+sudo ./build/bin/llama-k3-prepare -m /实际路径/第二个模型.gguf
 ```
 
-工具会避开账本中已有的分配。若新模型所选区间含未登记数据，默认停止；确认允许覆盖当前所选区间后，才加 `--force`。它不能用于 `--target auto`，也不能覆盖账本中已登记的模型区间：
+- 已装过的同一模型直接复用，不重复写盘。
+- `--rebuild` 强制重装到新的空档。
+- 所选区间含未登记数据时默认停止。确认可覆盖后加 `--force`；只登记了一块盘时同样不需要 `--target`，登记了多块盘才需要显式指定，避免写错盘。
 
-```bash
-sudo ./build/bin/llama-k3-prepare -m "$MODEL" --target "$SSD" --force
-```
+模型要求：单个 GGUF，含路由专家张量（`ffn_gate_exps` / `ffn_up_exps` / `ffn_down_exps`，或 fused `ffn_gate_up_exps`），且这些张量的量化类型能被 SPACEMIT 后端重排。实测通过 Qwen3-30B-A3B（Q4_0）与 Qwen3.5-35B-A3B（Q4_0、Q4_K_M）。类型不支持时打包会直接报出具体张量名。
 
 ## 4. 运行模型
 
-先检查 CLI 实际加载的 llama 库：
+和普通 llama.cpp 一样，直接传原始 GGUF 路径：
 
 ```bash
-ldd ./build/bin/llama-cli | grep libllama.so
+./build/bin/llama-cli -m /root/Qwen3-30B-A3B-Instruct-2507-Q4_0.gguf -t 8 -c 4096
 ```
-
-若显示的路径位于当前 `build/bin`，无需设置 `LD_LIBRARY_PATH`。若错误地加载了系统其他版本的 llama 库，在仓库根目录运行以下命令，再从同一终端启动 CLI、server 或 bench：
 
 ```bash
-export LD_LIBRARY_PATH="$PWD/build/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+./build/bin/llama-server -m /root/Qwen3-30B-A3B-Instruct-2507-Q4_0.gguf -t 8 \
+    --host 127.0.0.1 --port 8080 --ctx-size 4096 --batch-size 512 --metrics
 ```
-
-以下命令沿用 K3 AI 文档中的 CLI 参数，`MODEL` 使用已准备模型的原始 GGUF 路径：
 
 ```bash
-MODEL=/root/Qwen3-30B-A3B-Instruct-2507-Q4_0.gguf
-./build/bin/llama-cli -m "$MODEL" -t 8 --no-mmap -c 15360
+./build/bin/llama-bench -m /root/Qwen3-30B-A3B-Instruct-2507-Q4_0.gguf \
+    -t 8 -lm none -fa on -p 64 -n 64
 ```
 
-启动 server：
+无需 `LD_LIBRARY_PATH`：`build/bin` 下的程序使用同目录库。若确实加载到系统的其他版本，可临时 `export LD_LIBRARY_PATH="$PWD/build/bin:$LD_LIBRARY_PATH"`。
 
-```bash
-./build/bin/llama-server -m "$MODEL" -t 8 --host 127.0.0.1 --port 8080 \
-    --ctx-size 15360 --n-gpu-layers 0 --batch-size 512 --metrics --no-mmap
-```
+专家缓存读取统计打印在 stderr，例如 `k3 tensor-major SPDK: fills=... bytes=... read_ms=...`。
 
-运行基准：
+## 5. 参考性能
 
-```bash
-./build/bin/llama-bench -m "$MODEL" -t 8 -lm none -fa 1 -p 64 -n 64
-```
+8 线程、Flash Attention 开启、`-lm none`、`pp64`/`tg64`，单位 token/s：
+
+| 模型 | pp64 | tg64 |
+|---|---:|---:|
+| Qwen3-30B-A3B Q4_0 | 11.61 | 5.28 |
+| Qwen3.5-35B-A3B Q4_0 | 9.84 | 4.02 |
+| Qwen3.5-35B-A3B-UD-Q4_K_XL | 9.13 | 3.91 |

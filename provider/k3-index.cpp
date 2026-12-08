@@ -64,7 +64,8 @@ std::string digest(const std::string & s) {
 
 Index authorize(const std::string & manifest, const std::string & policy) {
     auto m = parse(manifest), p = parse(policy);
-    need(number(m.at("version")) == 1 && number(p.at("version")) == 1 && m.at("layout") == "spacemit-ime2-v1");
+    const auto layout = m.at("layout").get<std::string>();
+    need(number(m.at("version")) == 1 && number(p.at("version")) == 1 && layout == "spacemit-ime2-tensor-v1");
     Index i{};
     auto &model = m.at("model"), &im = m.at("image"), &ls = m.at("layers");
     i.model_sha  = model.at("sha256").get<std::string>();
@@ -81,15 +82,16 @@ Index authorize(const std::string & manifest, const std::string & policy) {
         l.offset  = aligned(v.at("offset"));
         auto   e  = number(v.at("experts"));
         auto & sz = v.at("sizes");
-        need(l.offset == pos && e && e <= INT_MAX && sz.is_array() && sz.size() == 3);
+        need(l.offset == pos && e <= INT_MAX && sz.is_array() && sz.size() == 3);
         l.experts = int(e);
         for (size_t k = 0; k < 3; k++) {
             auto n = aligned(sz.at(k));
-            need(n && n <= SIZE_MAX && n <= i.bytes - l.stride);
+            need(n <= SIZE_MAX && n <= i.bytes - l.stride);
             l.sizes[k] = size_t(n);
             l.stride += n;
         }
-        need(e <= (i.bytes - pos) / l.stride);
+        need(e > 1 ? (l.sizes[0] && l.sizes[2]) : l.stride == 0);
+        need(!e || (l.stride && e <= (i.bytes - pos) / l.stride));
         pos += e * l.stride;
         i.layers.push_back(l);
     }
@@ -134,7 +136,7 @@ Index authorize(const std::string & manifest, const std::string & policy) {
                 continue;
             }
             need(!found && a.at("status") == "ready" && off == i.offset && bytes == i.bytes &&
-                 a.at("model_sha256") == i.model_sha);
+                 a.at("model_sha256") == i.model_sha && a.at("layout") == layout);
             // Prepared allocations authenticate the layout directly. Alternatively,
             // a trusted producer can pin the digest of the complete sidecar.
             need(a.contains("layers") || a.contains("manifest_sha256"));

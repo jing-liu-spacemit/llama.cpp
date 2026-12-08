@@ -281,6 +281,18 @@ public:
     tensor_traits() : dense_ops_(resolve_gemm_i8<BLOC_TYPE, INTER_SIZE, false>()),
                       moe_ops_(resolve_gemm_i8<BLOC_TYPE, INTER_SIZE, true>()) {}
 
+    size_t expert_stride(const ggml_tensor * t) const override {
+        if (!moe_ops_.kernel || t->ne[2] < 2 || t->ne[3] != 1 || t->ne[0] <= 0 || t->ne[1] <= 0 ||
+            t->ne[0] % INTER_SIZE || t->ne[1] % NB_COLS || !ggml_is_contiguous(t)) {
+            return 0;
+        }
+        constexpr size_t block = get_repacked_block_type_size<BLOC_TYPE, INTER_SIZE, NB_COLS>();
+        const size_t blocks = t->ne[0] / INTER_SIZE;
+        if (blocks > SIZE_MAX / block) { return 0; }
+        const size_t row = blocks * block;
+        return row <= SIZE_MAX / t->ne[1] ? row * t->ne[1] : 0;
+    }
+
 private:
     static bool hp_aligned() {
         if constexpr ((std::is_same_v<BLOC_TYPE, block_q4_0> || std::is_same_v<BLOC_TYPE, block_q4_1> ||

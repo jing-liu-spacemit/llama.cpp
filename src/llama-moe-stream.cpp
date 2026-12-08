@@ -229,10 +229,9 @@ void llama_moe_stream::prepare_k3(const std::vector<std::string> & paths) {
 #ifdef LLAMA_MOE_STREAM_K3
     k3 = std::make_unique<llama_moe_stream_k3>(paths.at(0));
     for (const auto & sl : layers) {
-        if (!sl) {
-            throw std::runtime_error("missing expert layer in the prepacked image");
+        if (sl) {
+            k3->validate_layer(*sl);
         }
-        k3->validate_layer(*sl);
     }
 #else
     GGML_UNUSED(paths);

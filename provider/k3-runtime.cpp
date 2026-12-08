@@ -11,10 +11,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
+#include <cinttypes>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <thread>
 using k3::check;
 
@@ -33,10 +36,11 @@ struct k3_runtime {
     std::thread                 worker;
     bool                        ready = false, pending = false, stop = false;
     int                         result = 0;
-    uint64_t                    at     = 0;
+    std::array<uint64_t, 3>    at{};
     std::array<void *, 3>       dest{};
     std::array<size_t, 3>       sizes{};
     std::map<uintptr_t, size_t> blocks;
+    uint64_t read_count = 0, read_bytes = 0, read_ns = 0;
 
     k3_runtime(k3::Index i, k3::Fd fd, k3::Fd guard, k3::Fd lk) :
         index(std::move(i)),
@@ -62,7 +66,13 @@ struct k3_runtime {
                 break;
             }
             g.unlock();
-            rc = k3_io_read(io, at, dest.data(), sizes.data());
+            const auto start = std::chrono::steady_clock::now();
+            rc = k3_io_read(io, at.data(), dest.data(), sizes.data());
+            if (!rc) {
+                read_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+                read_bytes += sizes[0] + sizes[1] + sizes[2];
+                ++read_count;
+            }
             g.lock();
             result  = rc;
             pending = false;
@@ -84,8 +94,18 @@ struct k3_runtime {
             changed.notify_all();
             worker.join();
         }
+        {
+            std::fprintf(stderr, "k3 tensor-major SPDK: fills=%" PRIu64 " bytes=%" PRIu64 " read_ms=%.3f\n",
+                         read_count, read_bytes, read_ns / 1e6);
+        }
     }
 };
+
+// Every prepared model has exactly one manifest next to the GGUF.
+static std::string k3_manifest(const std::string & path) {
+    const std::string manifest = path + ".k3-tensor.json";
+    return access(manifest.c_str(), R_OK) == 0 ? manifest : std::string();
+}
 
 int k3_runtime_open(const char * path, k3_runtime ** out) {
     if (!out) {
@@ -105,8 +125,10 @@ int k3_runtime_open(const char * path, k3_runtime ** out) {
             return -errno;
         }
         auto p      = k3::contents(k3::trusted("/etc/llama-k3/storage.json"), json_limit);
-        auto m      = k3::contents(k3::regular(std::string(path) + ".k3.json"), json_limit);
-        auto i      = k3::authorize(m, p);
+        const auto manifest = k3_manifest(path);
+        check(!manifest.empty(), ENOENT, "no K3 model manifest next to the GGUF");
+        auto m = k3::contents(k3::regular(manifest), json_limit);
+        auto i = k3::authorize(m, p);
         auto fd     = k3::trusted(std::filesystem::absolute(path).lexically_normal().string(), false);
         // No lexical normalization across a symlink or '..' may change the object.
         auto actual = k3::regular(path);
@@ -141,6 +163,10 @@ int k3_runtime_open(const char * path, k3_runtime ** out) {
     } catch (...) {
         return -EIO;
     }
+}
+
+int k3_runtime_experts(k3_runtime * h, int layer) {
+    return h && layer >= 0 && size_t(layer) < h->index.layers.size() ? h->index.layers[layer].experts : -EINVAL;
 }
 
 int k3_runtime_layout(k3_runtime * h, int layer, size_t sizes[3]) {
@@ -193,6 +219,9 @@ int k3_runtime_read(k3_runtime * h, int layer, int expert, void * const dest[3],
     for (size_t k = 0; k < 3; k++) {
         auto p = addr[k] = reinterpret_cast<uintptr_t>(dest[k]);
         auto n           = sizes[k];
+        if (n == 0 && l.sizes[k] == 0 && !dest[k]) {
+            continue;
+        }
         auto it          = h->blocks.upper_bound(p);
         if (n != l.sizes[k] || p % 512 || n > UINTPTR_MAX - p || it == h->blocks.begin()) {
             return -EINVAL;
@@ -202,13 +231,17 @@ int k3_runtime_read(k3_runtime * h, int layer, int expert, void * const dest[3],
             return -EINVAL;
         }
         for (size_t j = 0; j < k; j++) {
-            if (p < addr[j] + sizes[j] && addr[j] < p + n) {
+            if (sizes[j] && p < addr[j] + sizes[j] && addr[j] < p + n) {
                 return -EINVAL;
             }
         }
     }
     std::unique_lock<std::mutex> q(h->queue);
-    h->at = h->index.offset + l.offset + uint64_t(expert) * l.stride;
+    uint64_t pos = h->index.offset + l.offset;
+    for (size_t k = 0; k < l.sizes.size(); ++k) {
+        h->at[k] = l.sizes[k] ? pos + uint64_t(expert) * l.sizes[k] : 0;
+        pos += l.sizes[k] * uint64_t(l.experts);
+    }
     std::copy_n(dest, 3, h->dest.begin());
     h->sizes   = l.sizes;
     h->pending = true;

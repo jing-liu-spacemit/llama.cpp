@@ -56,6 +56,7 @@ class tensor_traits_base {
         GGML_UNUSED(node);
         return false;
     }
+    virtual size_t expert_stride(const ggml_tensor *) const { return 0; }
     virtual int  repack(ggml_tensor * tensor, const void * data, size_t size) const     = 0;
 
     // Override for repacked tensors; the default copies raw bytes.

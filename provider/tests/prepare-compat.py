@@ -9,6 +9,6 @@ test = suite["Transaction"]()
 try:
     test.setUp()
     test.prepare()
-    subprocess.run([sys.argv[1], str(test.model) + ".k3.json", test.policy], check=True)
+    subprocess.run([sys.argv[1], str(test.model) + ".k3-tensor.json", test.policy], check=True)
 finally:
     test.doCleanups()

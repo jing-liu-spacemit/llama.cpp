@@ -143,6 +143,7 @@ struct llama_moe_stream {
 
     void print_stats() const;
 
+
     void prepare_k3(const std::vector<std::string> & paths);
 #ifdef LLAMA_MOE_STREAM_K3
     std::unique_ptr<llama_moe_stream_k3> k3;

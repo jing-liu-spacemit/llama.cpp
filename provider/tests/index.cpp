@@ -23,7 +23,7 @@ int main(int argc, char **argv) {
     const std::string model(64, 'a');
     json              m = {
         { "version", 1                                                                                      },
-        { "layout",  "spacemit-ime2-v1"                                                                     },
+        { "layout",  "spacemit-ime2-tensor-v1"                                                                     },
         { "model",   { { "sha256", model }, { "size", 42 }, { "mtime_ns", 7 } }                             },
         { "image",
          { { "id", "test" },
@@ -40,6 +40,7 @@ int main(int argc, char **argv) {
             { "offset",          512           },
             { "bytes",           3072          },
             { "status",          "ready"       },
+            { "layout",          "spacemit-ime2-tensor-v1" },
             { "model_sha256",    model         },
             { "manifest_sha256", k3::digest(s) }
         };

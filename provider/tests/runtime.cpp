@@ -56,8 +56,9 @@ void k3_io_close(k3_io *) {
     --opens;
 }
 
-int k3_io_read(k3_io *, uint64_t at, void * const dest[3], const size_t sz[3]) {
-    assert(at == 2048);
+int k3_io_read(k3_io *, const uint64_t at[3], void * const dest[3], const size_t sz[3]) {
+    // tensor-major: at[k] = image.offset + layer.offset + expert*sizes[k], pos advances by sizes[k]*experts
+    assert(at[0] == 1024 && at[1] == 2048 && at[2] == 3072);
     if (drop_read) return -EIO;
     for (int k = 0; k < 3; k++) {
         std::memset(dest[k], k + 1, sz[k]);
@@ -101,7 +102,7 @@ int main(int argc, char ** argv) {
     });
     json m      = {
         { "version", 1                                                                           },
-        { "layout",  "spacemit-ime2-v1"                                                          },
+        { "layout",  "spacemit-ime2-tensor-v1"                                                          },
         { "model",
          { { "sha256", sha },
                  { "size", 3 },
@@ -121,10 +122,11 @@ int main(int argc, char ** argv) {
          { "offset", 512 },
          { "bytes", 3072 },
          { "status", "ready" },
+         { "layout", "spacemit-ime2-tensor-v1" },
          { "layers", layers },
          { "model_sha256", sha } }
     });
-    std::ofstream("/model.k3.json") << m;
+    std::ofstream("/model.k3-tensor.json") << m;
     std::ofstream("/etc/llama-k3/storage.json") << json{
         { "version", 1                  },
         { "devices", json::array({ d }) }

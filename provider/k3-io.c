@@ -185,10 +185,11 @@ static void poll_queue(struct k3_io * dev, uint64_t start) {
     }
 }
 
-int k3_io_read(struct k3_io * dev, uint64_t offset, void * const dests[3], const size_t sizes[3]) {
+int k3_io_read(struct k3_io * dev, const uint64_t offsets[3], void * const dests[3], const size_t sizes[3]) {
     uint64_t           start = monotonic_ns();
     struct completions state = { 0 };
     for (unsigned k = 0; k < K3_PARTS && !state.error; ++k) {
+        uint64_t  offset    = offsets[k];
         uint8_t * dest      = dests[k];
         size_t    remaining = sizes[k];
         while (remaining && !state.error) {

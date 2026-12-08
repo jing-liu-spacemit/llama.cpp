@@ -25,12 +25,16 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-spacemit.h"
+
+#include <cstdlib>
 
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
 #include <cstring>
+#include <unistd.h>
 #include <cmath>
 #include <functional>
 #include <map>
@@ -1678,17 +1682,21 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
     vocab.load(ml, kv);
 }
 
-// Physical strides in the prepacked Qwen3MoE K3 image. Q4_1 is packed
-// more tightly than its GGUF representation. Never change the tensor's logical nb[].
-static size_t k3_packed_expert_bytes(int il, llm_tensor kind, const ggml_tensor & meta) {
-    const bool down = kind == LLM_TENSOR_FFN_DOWN_EXPS;
-    const bool q41 = down && meta.type == GGML_TYPE_Q4_1;
-    if (il < 0 || il >= 48 || (!down && kind != LLM_TENSOR_FFN_GATE_EXPS && kind != LLM_TENSOR_FFN_UP_EXPS) ||
-            meta.ne[0] != (down ? 768 : 2048) || meta.ne[1] != (down ? 2048 : 768) ||
-            meta.ne[2] != 128 || meta.ne[3] != 1 || meta.type != (q41 ? GGML_TYPE_Q4_1 : GGML_TYPE_Q4_0)) {
-        throw std::runtime_error(format("tensor %s does not match the prepacked K3 image", meta.name));
+static bool k3_manifest(const std::string & path) {
+    return !path.empty() && access((path + ".k3-tensor.json").c_str(), R_OK) == 0;
+}
+
+static size_t k3_backend_expert_stride(const ggml_tensor & meta) {
+    const auto dev = ggml_backend_dev_by_name("SPACEMIT0");
+    const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    const auto query = reg ? reinterpret_cast<ggml_backend_spacemit_expert_stride_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_spacemit_expert_stride")) : nullptr;
+    const size_t bytes = query ? query(&meta) : 0;
+    if (!bytes || bytes % 512) {
+        throw std::runtime_error(format("SPACEMIT cannot stream packed expert slices for %s (%s)",
+                                        meta.name, ggml_type_name(meta.type)));
     }
-    return q41 ? 933888 : 884736;
+    return bytes;
 }
 
 static bool llama_moe_stream_is_exps(llm_tensor tensor) {
@@ -1731,9 +1739,8 @@ static bool llama_moe_stream_is_exps_name(const std::string & name) {
 // resolve the per-layer expert cache slot count; returns 0 when streaming should not be enabled
 // (not a MoE model, or the cache would hold every expert anyway)
 static uint32_t llama_moe_stream_resolve_slots(const llama_model_params & params, const llama_hparams & hparams, const llama_model_loader & ml) {
-    if (ml.k3_stream && (ml.file_paths.size() != 1 || ml.arch_name != "qwen3moe" || hparams.n_layer() != 48 ||
-            hparams.n_expert != 128 || !hparams.n_expert_used())) {
-        throw std::runtime_error("the K3 expert image requires a single-file 48-layer Qwen3MoE with 128 experts");
+    if (ml.k3_stream && (ml.file_paths.size() != 1 || !hparams.n_expert || !hparams.n_expert_used())) {
+        throw std::runtime_error("K3 streaming needs a single GGUF with routed experts");
     }
     if (hparams.n_expert == 0 || hparams.n_expert_used() == 0) {
         LLAMA_LOG_WARN("%s: MoE expert streaming requires a MoE model -- disabled\n", __func__);
@@ -1744,15 +1751,13 @@ static uint32_t llama_moe_stream_resolve_slots(const llama_model_params & params
 
     if (ml.k3_stream) {
         uint64_t per_slot = 0;
-        for (int il = 0; il < 48; ++il) {
-            for (auto kind : {LLM_TENSOR_FFN_GATE_EXPS, LLM_TENSOR_FFN_UP_EXPS, LLM_TENSOR_FFN_DOWN_EXPS}) {
-                const auto name = LLM_TN_IMPL(LLM_ARCH_QWEN3MOE, kind, "weight", il, -1).str();
-                const auto * w = ml.get_weight(name.c_str());
-                if (!w) { throw std::runtime_error(format("missing prepacked tensor metadata: %s", name.c_str())); }
-                // The backend allocation also covers ggml's logical tensor size.
-                per_slot += std::max(k3_packed_expert_bytes(il, kind, *w->tensor),
-                        ggml_nbytes(w->tensor) / hparams.n_expert);
+        for (const auto & [name, w] : ml.weights_map) {
+            if (llama_moe_stream_is_exps_name(name) && w.tensor->ne[2] == hparams.n_expert) {
+                per_slot += std::max(k3_backend_expert_stride(*w.tensor), ggml_nbytes(w.tensor) / hparams.n_expert);
             }
+        }
+        if (!per_slot) {
+            throw std::runtime_error("no routed expert tensors for K3 streaming");
         }
         if (!n_slots && params.moe_stream_budget) {
             n_slots = params.moe_stream_budget / per_slot;
@@ -2669,8 +2674,11 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
             auto * cache = stream.create_cache_tensor(tn.bid, buft, w->tensor, w->idx, w->offs);
             if (k3) {
                 auto & weight = stream.layer(tn.bid)->weights.back();
-                weight.role = tn.tensor == LLM_TENSOR_FFN_GATE_EXPS ? 0 : tn.tensor == LLM_TENSOR_FFN_UP_EXPS ? 1 : 2;
-                weight.packed_stride = k3_packed_expert_bytes(tn.bid, tn.tensor, *w->tensor);
+                weight.role = tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS ? 2 : tn.tensor == LLM_TENSOR_FFN_UP_EXPS ? 1 : 0;
+                weight.packed_stride = k3_backend_expert_stride(*w->tensor);
+                if (k3_backend_expert_stride(*cache) != weight.packed_stride) {
+                    throw std::runtime_error(format("SPACEMIT cache layout differs for %s", name.c_str()));
+                }
                 if (ggml_backend_buft_get_alloc_size(buft, cache) < stream.n_slots * weight.packed_stride) {
                     throw std::runtime_error(format("insufficient packed cache storage for %s", name.c_str()));
                 }

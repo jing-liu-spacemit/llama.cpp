@@ -3,6 +3,8 @@
 #include "ggml-cpp.h"
 #include "../provider/k3-runtime.h"
 
+#include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -19,7 +21,7 @@ struct llama_moe_stream_k3 {
 
     void validate_layer(llama_moe_stream_layer & layer);
     void alloc_bufs(ggml_backend_buffer_type_t buft, ggml_context * ctx, std::vector<ggml_backend_buffer_ptr> & bufs);
-    bool load(const llama_moe_stream_layer & layer, int expert, int slot) const;
+    bool load(const llama_moe_stream_layer & layer, int expert, int slot);
 
 private:
     k3_runtime * runtime = nullptr;

@@ -4,7 +4,11 @@
 #include "llama-moe-stream.h"
 #include "../ggml/src/ggml-backend-impl.h"
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <sys/stat.h>
@@ -13,13 +17,16 @@ bool llama_moe_stream_k3::has_index(const std::string & model_path) {
     if (model_path.empty()) {
         return false; // FD and caller-supplied metadata have no companion path
     }
-    const std::string index = model_path + ".k3.json";
+    // Every prepared model has exactly one manifest next to the GGUF, and the runtime
+    // accepts only that layout. Probing legacy names would enter K3 mode on a stale
+    // sidecar and then fail inside k3_runtime_open.
+    const std::string index = model_path + ".k3-tensor.json";
     struct stat st;
     if (stat(index.c_str(), &st) != 0) {
-        if (errno == ENOENT) {
-            return false;
+        if (errno != ENOENT) {
+            throw std::runtime_error(format("cannot stat %s: %s", index.c_str(), strerror(errno)));
         }
-        throw std::runtime_error(format("cannot stat %s: %s", index.c_str(), strerror(errno)));
+        return false;
     }
     if (!S_ISREG(st.st_mode)) {
         throw std::runtime_error(format("expected a regular K3 index file: %s", index.c_str()));
@@ -43,16 +50,21 @@ llama_moe_stream_k3::~llama_moe_stream_k3() {
 
 void llama_moe_stream_k3::validate_layer(llama_moe_stream_layer & layer) {
     size_t stride[3];
-    if (layer.weights.size() != 3 || k3_runtime_layout(runtime, layer.il, stride) != 0) {
-        throw std::runtime_error(format("missing packed expert triple for layer %d", layer.il));
+    if (k3_runtime_layout(runtime, layer.il, stride) != 0 ||
+        k3_runtime_experts(runtime, layer.il) != int(layer.n_expert)) {
+        throw std::runtime_error(format("missing layout or mismatched expert count for layer %d", layer.il));
     }
     unsigned seen = 0;
+    const unsigned expected = (stride[0] ? 1u : 0u) | (stride[1] ? 2u : 0u) | (stride[2] ? 4u : 0u);
     for (const auto & wt : layer.weights) {
         if (wt.file_idx != 0 || wt.role < 0 || wt.role >= 3 || (seen & (1u << wt.role)) ||
                 wt.packed_stride != stride[wt.role]) {
-            throw std::runtime_error(format("incompatible packed image layout for %s", wt.cache->name));
+            throw std::runtime_error(format("incompatible expert image layout for %s", wt.cache->name));
         }
         seen |= 1u << wt.role;
+    }
+    if (seen != expected) {
+        throw std::runtime_error(format("missing packed weights for layer %d", layer.il));
     }
 }
 
@@ -88,7 +100,7 @@ void llama_moe_stream_k3::alloc_bufs(ggml_backend_buffer_type_t buft, ggml_conte
     LLAMA_LOG_INFO("%s: SPACEMIT direct-DMA cache = %.2f MiB\n", __func__, total / 1024.0 / 1024.0);
 }
 
-bool llama_moe_stream_k3::load(const llama_moe_stream_layer & layer, int expert, int slot) const {
+bool llama_moe_stream_k3::load(const llama_moe_stream_layer & layer, int expert, int slot) {
     void * dest[3] = {};
     size_t size[3] = {};
     for (const auto & wt : layer.weights) {
